@@ -1,0 +1,12 @@
+# Output pribadi (berisi UUID SSD & konfigurasi perangkat)
+generated/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Log & temporary files
+*.log
+*.tmp
+.DS_Store
