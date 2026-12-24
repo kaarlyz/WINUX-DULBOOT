@@ -619,6 +619,93 @@ def scan_folder_for_isos(folder: Path, max_depth: int = 2) -> List[Tuple[Path, f
     return found
 
 
+def scan_system_for_isos(exclude_mounts: List[str]) -> Tuple[List[Tuple[Path, float, bool]], List[Tuple[Path, float]]]:
+    """Auto-scan common user folders & external mounts (excluding Ventoy) for .iso files and active .iso downloads."""
+    home = Path.home()
+    roots: List[Tuple[Path, int]] = [
+        (home / "Downloads", 3),
+        (home / "Desktop", 2),
+        (home / "Documents", 2),
+        (home / "Videos", 2),
+        (home, 2),
+    ]
+    exclude_resolved: List[Path] = []
+    for em in exclude_mounts:
+        try:
+            exclude_resolved.append(Path(em).resolve())
+        except OSError:
+            pass
+
+    for media_base in (Path("/run/media"), Path("/media"), Path("/mnt")):
+        if not media_base.exists():
+            continue
+        try:
+            for child in media_base.iterdir():
+                if not child.is_dir():
+                    continue
+                if media_base.name == "media" and child.parent == Path("/run/media"):
+                    for mnt in child.iterdir():
+                        if mnt.is_dir():
+                            roots.append((mnt, 2))
+                else:
+                    roots.append((child, 2))
+        except OSError:
+            continue
+
+    seen_iso: set[Path] = set()
+    seen_part: set[Path] = set()
+    isos: List[Tuple[Path, float, bool]] = []
+    partials: List[Tuple[Path, float]] = []
+
+    def is_excluded(p: Path) -> bool:
+        try:
+            rp = p.resolve()
+        except OSError:
+            return True
+        return any(rp == ex or ex in rp.parents for ex in exclude_resolved)
+
+    for root_dir, max_depth in roots:
+        if not root_dir.exists() or not root_dir.is_dir() or is_excluded(root_dir):
+            continue
+        base_parts = len(root_dir.parts)
+        for root, dirs, files in os.walk(root_dir):
+            cur = Path(root)
+            if is_excluded(cur):
+                dirs[:] = []
+                continue
+            depth = len(cur.parts) - base_parts
+            if depth >= max_depth:
+                dirs[:] = []
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if not d.startswith(".") and d not in ("node_modules", "__pycache__", "proc", "sys", "dev")
+            ]
+            for fname in sorted(files):
+                low = fname.lower()
+                fpath = cur / fname
+                try:
+                    if low.endswith(".iso"):
+                        rp = fpath.resolve()
+                        if rp in seen_iso:
+                            continue
+                        seen_iso.add(rp)
+                        sz = human_bytes_to_gib(fpath.stat().st_size)
+                        isos.append((fpath, sz, is_windows_iso_name(fname)))
+                    elif any(low.endswith(sfx) for sfx in (".iso.part", ".iso.crdownload", ".iso.aria2")):
+                        rp = fpath.resolve()
+                        if rp in seen_part:
+                            continue
+                        seen_part.add(rp)
+                        sz = human_bytes_to_gib(fpath.stat().st_size)
+                        partials.append((fpath, sz))
+                except OSError:
+                    continue
+
+    isos.sort(key=lambda t: (not t[2], t[1] < 0.1, -t[1], str(t[0]).lower()))
+    partials.sort(key=lambda t: (-t[1], str(t[0]).lower()))
+    return isos, partials
+
+
 def build_ventoy_config(info: SystemInfo, existing_path: Optional[Path] = None) -> dict:
     cfg: dict = {}
     if existing_path and existing_path.exists():
@@ -1102,7 +1189,7 @@ class DualBootTUI:
         self.menu_items = [
             ("Atur Dual Boot (Wizard)", "Panduan tanya-jawab sampai paket & skrip siap pakai"),
             ("Otomatisasi Install Windows", "Atur nama akun, nama PC, & lewati login Microsoft"),
-            ("Salin ISO Windows ke Ventoy", "Pilih folder berisi ISO, lalu salin otomatis ke flashdisk"),
+            ("Salin ISO Windows ke Ventoy", "Pindai otomatis & jelajahi folder tanpa mengetik"),
             ("Cek Siap Restart", "Pastikan ISO, skrip, & flashdisk sudah benar semua"),
             ("Cek Spesifikasi Laptop", "Lihat apakah perangkat cocok untuk dual boot Windows"),
             ("Cek Flashdisk Ventoy", "Lihat sisa ruang & daftar ISO di flashdisk"),
@@ -1781,49 +1868,227 @@ class DualBootTUI:
         self.stdscr.refresh()
         self.stdscr.getch()
 
+    def browse_for_iso(self, start_dir: Optional[Path] = None) -> Optional[Path]:
+        cur = (start_dir or Path.home()).expanduser()
+        if not cur.exists() or not cur.is_dir():
+            cur = Path.home()
+        idx = 0
+        offset = 0
+
+        while True:
+            entries: List[Tuple[str, Optional[Path], str]] = []
+            if cur.parent != cur:
+                entries.append((".. (Folder di atasnya)", cur.parent, "UP"))
+            try:
+                children = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+                for ch in children:
+                    if ch.name.startswith("."):
+                        continue
+                    if ch.is_dir():
+                        entries.append((f"[DIR] {ch.name}/", ch, "DIR"))
+                    elif ch.is_file() and ch.suffix.lower() == ".iso":
+                        try:
+                            sz = human_bytes_to_gib(ch.stat().st_size)
+                        except OSError:
+                            sz = 0.0
+                        badge = "[WIN]" if is_windows_iso_name(ch.name) else "[ISO]"
+                        entries.append((f"{badge} {ch.name} ({sz:.2f} GiB)", ch, "ISO"))
+            except PermissionError:
+                entries.append(("(Tidak ada izin membaca folder ini)", None, "INFO"))
+
+            if idx >= len(entries):
+                idx = max(0, len(entries) - 1)
+
+            self.draw_header_footer(
+                "Jelajahi Folder (Tanpa Mengetik)",
+                "↑/↓: Pilih   Enter: Buka/Pilih ISO   ←/Backspace: Naik   Esc/q: Batal",
+            )
+            h, w = self.stdscr.getmaxyx()
+            self.safe_addstr(4, 3, f"Lokasi: {cur}", curses.color_pair(1) | curses.A_BOLD)
+            visible = max(3, h - 10)
+            if idx < offset:
+                offset = idx
+            elif idx >= offset + visible:
+                offset = idx - visible + 1
+
+            if not entries:
+                self.safe_addstr(6, 5, "(Kosong — tidak ada subfolder atau file .iso)", curses.A_DIM)
+            else:
+                for row in range(visible):
+                    ei = offset + row
+                    if ei >= len(entries):
+                        break
+                    label, _, kind = entries[ei]
+                    y = 6 + row
+                    if ei == idx:
+                        self.safe_addstr(y, 2, f" ▸ {label}".ljust(max(0, w - 5)), curses.color_pair(5) | curses.A_BOLD)
+                    else:
+                        col = curses.color_pair(2) | curses.A_BOLD if kind == "ISO" else (curses.color_pair(1) if kind == "DIR" else 0)
+                        self.safe_addstr(y, 2, f"   {label}", col)
+
+            self.stdscr.refresh()
+            key = self.stdscr.getch()
+            if key in (ord("q"), 27):
+                return None
+            elif key in (curses.KEY_UP, ord("k")) and idx > 0:
+                idx -= 1
+            elif key in (curses.KEY_DOWN, ord("j")) and idx < len(entries) - 1:
+                idx += 1
+            elif key in (curses.KEY_LEFT, curses.KEY_BACKSPACE, 127, 8):
+                if cur.parent != cur:
+                    cur = cur.parent
+                    idx = 0
+                    offset = 0
+            elif key in (10, 13) and entries:
+                _, target, kind = entries[idx]
+                if target is None:
+                    continue
+                if kind in ("DIR", "UP"):
+                    cur = target
+                    idx = 0
+                    offset = 0
+                elif kind == "ISO":
+                    return target
+
     def screen_import_iso(self) -> None:
-        default_dir = str(Path.home() / "Downloads")
-        raw_dir = self.prompt_text(
-            "Cari & Salin ISO Windows",
-            "Masukkan lokasi folder berisi file .iso (contoh: ~/Downloads):",
-            self.state.get("last_iso_dir", default_dir),
-        )
-        if raw_dir is None:
-            return
-        folder = Path(raw_dir).expanduser()
-        if not folder.exists() or not folder.is_dir():
-            self.draw_header_footer("Folder Tidak Ditemukan", "Tekan tombol apa saja untuk kembali")
-            self.safe_addstr(5, 3, f"[FAIL] Folder tidak ditemukan: {folder}", curses.color_pair(4) | curses.A_BOLD)
+        self.draw_header_footer("Salin ISO Windows ke Ventoy", "Memindai semua folder umum otomatis...")
+        self.safe_addstr(5, 3, "Sedang menganalisis ~/Downloads, ~/Desktop, ~/Documents, & drive lain...", curses.A_DIM)
+        self.stdscr.refresh()
+
+        isos, partials = scan_system_for_isos(self.info.ventoy_mounts)
+
+        actions: List[Tuple[str, Optional[Path], float, bool]] = []
+        for p, sz, is_win in isos:
+            badge = "[WIN]" if is_win else "[ISO]"
+            status = " (BELUM SELESAI / 0 byte)" if sz < 0.1 else f" ({sz:.2f} GiB)"
+            actions.append((f"{badge} {p.name}{status}", p, sz, is_win))
+        for part_p, part_sz in partials:
+            actions.append((f"[DOWNLOADING] {part_p.name} ({part_sz:.2f} GiB)", part_p, part_sz, False))
+
+        browse_idx = len(actions)
+        actions.append(("Jelajahi folder secara visual (tanpa mengetik)...", None, 0.0, False))
+        manual_idx = len(actions)
+        actions.append(("Ketik lokasi folder manual...", None, 0.0, False))
+        rescan_idx = len(actions)
+        actions.append(("Pindai ulang semua folder", None, 0.0, False))
+
+        idx = 0
+        offset = 0
+        chosen_iso: Optional[Tuple[Path, float, bool]] = None
+
+        while True:
+            self.draw_header_footer(
+                "Salin ISO Windows ke Ventoy (Auto-Scan)",
+                "↑/↓: Pilih   Enter: Lanjut   r: Pindai Ulang   Esc/q: Kembali",
+            )
+            h, w = self.stdscr.getmaxyx()
+            summary = f"Hasil scan otomatis: {len(isos)} file .iso"
+            if partials:
+                summary += f" │ {len(partials)} sedang download"
+            self.safe_addstr(4, 3, summary, curses.color_pair(1) | curses.A_BOLD)
+
+            visible = max(3, (h - 10) // 2)
+            if idx < offset:
+                offset = idx
+            elif idx >= offset + visible:
+                offset = idx - visible + 1
+
+            for row in range(visible):
+                ai = offset + row
+                if ai >= len(actions):
+                    break
+                label, target_p, sz, is_win = actions[ai]
+                y = 6 + row * 2
+                if y + 1 >= h - 3:
+                    break
+                sub = str(target_p.parent) if target_p is not None else (
+                    "Buka pemilih folder pakai tombol panah" if ai == browse_idx else (
+                        "Masukkan path folder sendiri jika tidak ada di daftar" if ai == manual_idx else "Scan ulang jika download baru saja selesai"
+                    )
+                )
+                if ai == idx:
+                    self.safe_addstr(y, 2, f" ▸ {label}".ljust(max(0, w - 5)), curses.color_pair(5) | curses.A_BOLD)
+                else:
+                    if label.startswith("[WIN]") and sz >= 0.1:
+                        col = curses.color_pair(2) | curses.A_BOLD
+                    elif label.startswith("[DOWNLOADING]") or "(BELUM SELESAI" in label:
+                        col = curses.color_pair(3)
+                    else:
+                        col = curses.A_BOLD if target_p is None else 0
+                    self.safe_addstr(y, 2, f"   {label}", col)
+                self.safe_addstr(y + 1, 5, sub, curses.A_DIM)
+
             self.stdscr.refresh()
-            self.stdscr.getch()
+            key = self.stdscr.getch()
+            if key in (ord("q"), 27):
+                return
+            elif key in (curses.KEY_UP, ord("k")) and idx > 0:
+                idx -= 1
+            elif key in (curses.KEY_DOWN, ord("j")) and idx < len(actions) - 1:
+                idx += 1
+            elif key == ord("r"):
+                self.screen_import_iso()
+                return
+            elif key in (10, 13):
+                if idx == rescan_idx:
+                    self.screen_import_iso()
+                    return
+                elif idx == browse_idx:
+                    picked = self.browse_for_iso(Path.home() / "Downloads")
+                    if picked is None:
+                        continue
+                    try:
+                        sz = human_bytes_to_gib(picked.stat().st_size)
+                    except OSError:
+                        sz = 0.0
+                    chosen_iso = (picked, sz, is_windows_iso_name(picked.name))
+                    break
+                elif idx == manual_idx:
+                    raw_dir = self.prompt_text(
+                        "Ketik Folder ISO",
+                        "Masukkan lokasi folder berisi file .iso:",
+                        self.state.get("last_iso_dir", str(Path.home() / "Downloads")),
+                    )
+                    if raw_dir is None:
+                        continue
+                    folder = Path(raw_dir).expanduser()
+                    if not folder.exists() or not folder.is_dir():
+                        self.draw_header_footer("Folder Tidak Ditemukan", "Tekan tombol apa saja untuk kembali")
+                        self.safe_addstr(5, 3, f"[FAIL] Folder tidak ditemukan: {folder}", curses.color_pair(4) | curses.A_BOLD)
+                        self.stdscr.refresh()
+                        self.stdscr.getch()
+                        continue
+                    self.state["last_iso_dir"] = str(folder)
+                    save_state(self.state)
+                    found = scan_folder_for_isos(folder, max_depth=3)
+                    if not found:
+                        self.draw_header_footer("Tidak Ada File ISO", "Tekan tombol apa saja untuk kembali")
+                        self.safe_addstr(5, 3, f"[WARN] Tidak ditemukan file .iso di: {folder}", curses.color_pair(3) | curses.A_BOLD)
+                        self.stdscr.refresh()
+                        self.stdscr.getch()
+                        continue
+                    opts = [(f"{'[WIN] ' if iw else '[ISO] '}{p.name} ({s:.2f} GiB)", str(p)) for p, s, iw in found]
+                    sel = self.prompt_choice("Pilih ISO", f"Ditemukan {len(found)} file .iso:", opts, 0)
+                    if sel is None:
+                        continue
+                    chosen_iso = found[sel]
+                    break
+                else:
+                    label, target_p, sz, is_win = actions[idx]
+                    if target_p is not None and label.startswith("[DOWNLOADING]"):
+                        self.draw_header_footer("Download Masih Berjalan", "Tekan tombol apa saja untuk kembali")
+                        self.safe_addstr(5, 3, f"[WARN] {target_p.name} masih dalam proses download ({sz:.2f} GiB).", curses.color_pair(3) | curses.A_BOLD)
+                        self.safe_addstr(7, 3, "Tunggu sampai selesai penuh lalu tekan 'r' untuk pindai ulang.")
+                        self.stdscr.refresh()
+                        self.stdscr.getch()
+                        continue
+                    if target_p is not None:
+                        chosen_iso = (target_p, sz, is_win)
+                        break
+
+        if chosen_iso is None:
             return
-
-        self.state["last_iso_dir"] = str(folder)
-        save_state(self.state)
-
-        isos = scan_folder_for_isos(folder, max_depth=2)
-        if not isos:
-            self.draw_header_footer("Tidak Ada File ISO", "Tekan tombol apa saja untuk kembali")
-            self.safe_addstr(5, 3, f"[WARN] Tidak ditemukan file .iso di: {folder}", curses.color_pair(3) | curses.A_BOLD)
-            self.safe_addstr(7, 3, "Pastikan download ISO sudah selesai (bukan .part / .crdownload).")
-            self.stdscr.refresh()
-            self.stdscr.getch()
-            return
-
-        iso_opts = [
-            (f"{'[WIN] ' if is_win else '[ISO] '}{p.name} ({sz:.2f} GiB)", str(p))
-            for p, sz, is_win in isos
-        ]
-        sel = self.prompt_choice(
-            "Pilih ISO yang Terdeteksi",
-            f"Ditemukan {len(isos)} file .iso di {folder}:",
-            iso_opts,
-            0,
-        )
-        if sel is None:
-            return
-
-        src_path, src_gib, is_win = isos[sel]
+        src_path, src_gib, is_win = chosen_iso
         size_bytes = src_path.stat().st_size
         if size_bytes < 100 * 1024 * 1024:
             self.draw_header_footer("ISO Belum Selesai / Kosong", "Tekan tombol apa saja untuk kembali")
