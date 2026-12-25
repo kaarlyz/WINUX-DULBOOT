@@ -244,10 +244,17 @@ def gather_system_info() -> SystemInfo:
             info.ventoy_total_gib = human_bytes_to_gib(usage.total)
             info.ventoy_free_gib = human_bytes_to_gib(usage.free)
             scan_dirs = [vpath]
+            seen_dirs: set[Path] = {vpath.resolve()}
             for sub in ("Windows", "ISO", "iso", "windows"):
                 sp = vpath / sub
                 if sp.is_dir():
-                    scan_dirs.append(sp)
+                    try:
+                        rsp = sp.resolve()
+                    except OSError:
+                        continue
+                    if rsp not in seen_dirs:
+                        seen_dirs.add(rsp)
+                        scan_dirs.append(sp)
             for sdir in scan_dirs:
                 for item in sorted(sdir.iterdir()):
                     if item.is_file() and item.suffix.lower() == ".iso":
@@ -728,7 +735,7 @@ def build_ventoy_config(info: SystemInfo, existing_path: Optional[Path] = None) 
     # Also match any Windows ISO already present on Ventoy outside /Windows/
     for rel_name, _ in info.ventoy_isos:
         rel_posix = rel_name.replace("\\", "/")
-        if rel_posix.startswith("Windows/"):
+        if rel_posix.lower().startswith("windows/"):
             continue
         if is_windows_iso_name(Path(rel_posix).name):
             rules.append({"image": f"/{rel_posix}", "template": "/ventoy/autounattend.xml"})
@@ -825,25 +832,58 @@ def run_preflight_checks(info: SystemInfo) -> List[Tuple[str, str, str]]:
         else:
             results.append(("FAIL", "ISO Windows di Ventoy", f"{win_iso.name} terlalu kecil ({sz_gib:.2f} GiB) — kemungkinan korup/belum selesai!"))
 
-        if shutil.which("bsdtar") and sz_gib >= 2.0:
-            rc, out = run_cmd(["bsdtar", "-tf", str(win_iso)], timeout=25)
-            if rc == 0:
-                low = out.lower()
+        if sz_gib >= 2.0:
+            has_iso9660 = False
+            has_eltorito = False
+            has_udf = False
+            try:
+                with open(win_iso, "rb") as fiso:
+                    fiso.seek(0x8000)
+                    has_iso9660 = fiso.read(6) == b"\x01CD001"
+                    fiso.seek(0x8800)
+                    el_hdr = fiso.read(40)
+                    has_eltorito = el_hdr.startswith(b"\x00CD001") and b"EL TORITO" in el_hdr
+                    fiso.seek(0x9800)
+                    udf_area = fiso.read(0x2000)
+                    has_udf = (b"BEA01" in udf_area) and (b"NSR02" in udf_area or b"NSR03" in udf_area)
+            except OSError:
+                pass
+
+            if shutil.which("7z"):
+                rc7, out7 = run_cmd(["7z", "l", str(win_iso)], timeout=25)
+                low7 = out7.lower() if rc7 == 0 else ""
+                if rc7 == 0 and "bootx64.efi" in low7 and ("install.wim" in low7 or "install.esd" in low7):
+                    results.append(("OK", "Struktur ISO Windows", "bootx64.efi & sources/install.(wim|esd) lengkap (7z)!"))
+                elif rc7 == 0:
+                    results.append(("FAIL", "Struktur ISO Windows", "File boot/install tidak ditemukan di dalam ISO (7z)."))
+                else:
+                    results.append(("FAIL", "Struktur ISO Windows", f"7z gagal membaca ISO: {out7[:80]}"))
+            elif shutil.which("bsdtar"):
+                rc, out = run_cmd(["bsdtar", "-tf", str(win_iso)], timeout=25)
+                low = out.lower() if rc == 0 else ""
                 has_efi = "efi/boot/bootx64.efi" in low
                 has_wim = "sources/install.wim" in low or "sources/install.esd" in low
-                if has_efi and has_wim:
+                if rc == 0 and has_efi and has_wim:
                     results.append(("OK", "Struktur ISO Windows", "bootx64.efi & sources/install.(wim|esd) lengkap!"))
-                else:
+                elif rc == 0 and has_iso9660 and has_eltorito and has_udf and "readme.txt" in low:
+                    results.append(("OK", "Struktur ISO Windows", "Format resmi UDF + El-Torito bootable valid (ISO Windows 10/11)!"))
+                elif rc == 0 and has_eltorito and has_udf:
+                    results.append(("OK", "Struktur ISO Windows", "Header bootable UDF + El-Torito terdeteksi valid."))
+                elif rc == 0:
                     missing = []
                     if not has_efi:
                         missing.append("efi/boot/bootx64.efi")
                     if not has_wim:
                         missing.append("sources/install.wim/esd")
                     results.append(("FAIL", "Struktur ISO Windows", f"File hilang di ISO: {', '.join(missing)}"))
+                else:
+                    results.append(("FAIL", "Struktur ISO Windows", f"bsdtar gagal membaca ISO: {out[:80]}"))
+            elif has_eltorito and has_udf:
+                results.append(("OK", "Struktur ISO Windows", "Header bootable UDF + El-Torito terdeteksi valid."))
             else:
-                results.append(("FAIL", "Struktur ISO Windows", f"bsdtar gagal membaca ISO: {out[:80]}"))
+                results.append(("SKIP", "Struktur ISO Windows", "bsdtar/7z tidak tersedia."))
         else:
-            results.append(("SKIP", "Struktur ISO Windows", "bsdtar tidak tersedia atau ISO belum lengkap."))
+            results.append(("SKIP", "Struktur ISO Windows", "ISO belum lengkap."))
 
     # 3. ventoy.json validation
     vj_path = vroot / "ventoy" / "ventoy.json"
