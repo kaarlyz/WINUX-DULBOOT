@@ -443,6 +443,17 @@ sudo resize2fs "$PART"
 
 echo
 echo "SELESAI! Cek hasil dengan: lsblk -o NAME,SIZE,FSTYPE,PARTTYPENAME"
+sync
+
+USB_BOOT="$(efibootmgr -v 2>/dev/null | grep -iE 'USB\\(|ventoy|sandisk|kingston|removable' | grep -oE '^Boot[0-9A-Fa-f]{4}' | head -n1 | sed 's/Boot//' || true)"
+if [[ -n "$USB_BOOT" ]]; then
+  echo
+  read -r -p "Langsung restart ke Ventoy (BootNext=Boot$USB_BOOT) tanpa pencet F2/F11? [y/N]: " rb
+  if [[ "$rb" =~ ^[Yy]$ ]]; then
+    sudo efibootmgr -n "$USB_BOOT"
+    sudo reboot
+  fi
+fi
 echo "Setelah ini reboot ke Ventoy dan pilih ISO Windows untuk install di Unallocated Space."
 """
 
@@ -1289,6 +1300,7 @@ class DualBootTUI:
             ("Cek Flashdisk Ventoy", "Lihat sisa ruang & daftar ISO di flashdisk"),
             ("Daftar Langkah Setup", "Tandai langkah yang sudah kamu selesaikan"),
             ("Simpan Semua Skrip", "Ekspor skrip + panduan 00_PANDUAN_LIVEBOOT.txt"),
+            ("Restart ke Ventoy (BootNext)", "Langsung reboot ke flashdisk tanpa tekan F2/F11/F12"),
         ]
         self.selected = 0
         self.status_msg = "Tekan 1 atau Enter pada 'Mode Otomatis (1 Alur)' untuk mulai paling gampang."
@@ -1533,6 +1545,40 @@ class DualBootTUI:
             self.stdscr.getch()
             return False
 
+    def find_usb_boot_entry(self) -> Optional[EfiEntry]:
+        for e in self.info.efi_entries:
+            if e.is_current:
+                continue
+            low_raw = e.raw_line.lower()
+            low_lbl = e.label.lower()
+            if "usb(" in low_raw or "ventoy" in low_lbl or "sandisk" in low_lbl:
+                return e
+        return None
+
+    def offer_bootnext_ventoy(self, headline: str = "Restart Langsung ke Ventoy?") -> None:
+        usb_entry = self.find_usb_boot_entry()
+        if not usb_entry:
+            self.draw_header_footer("Boot Entry USB Tidak Ditemukan", "Tekan tombol apa saja untuk kembali")
+            self.safe_addstr(5, 3, "[WARN] Tidak ditemukan entri USB/Ventoy di efibootmgr.", curses.color_pair(3) | curses.A_BOLD)
+            self.safe_addstr(7, 3, "Colokkan flashdisk Ventoy lalu tekan 'r' atau restart manual lewat BIOS (F2/F11/F12).")
+            self.stdscr.refresh()
+            self.stdscr.getch()
+            return
+        ans = self.prompt_choice(
+            headline,
+            f"Otomatis restart sekali ke {usb_entry.label} (Boot{usb_entry.num}) tanpa pencet F2/F11:",
+            [
+                ("Ya, sync & restart ke Ventoy sekarang", f"Jalankan sync + sudo efibootmgr -n {usb_entry.num} && sudo reboot"),
+                ("Nanti saja, kembali ke menu", "Tetap di Linux dulu"),
+            ],
+            1,
+        )
+        if ans == 0:
+            self.run_external_interactive(
+                ["bash", "-c", f"sync && sudo efibootmgr -n {usb_entry.num} && echo 'Restarting ke Ventoy...' && sudo reboot"],
+                f"Mengatur BootNext ke {usb_entry.label} (Boot{usb_entry.num})",
+            )
+
     def screen_one_flow_auto(self) -> None:
         self.info = gather_system_info()
         # Smart auto-routing: if Windows is already installed, jump straight to finishing!
@@ -1667,8 +1713,13 @@ class DualBootTUI:
         self.safe_addstr(8, 5, f"ISO Windows    : {copied_iso_msg}")
         self.safe_addstr(9, 5, f"Panduan USB    : 00_PANDUAN_LIVEBOOT.txt & dualboot-setup/")
         self.safe_addstr(11, 3, "Langkah berikutnya: Restart → Boot Ventoy → Jalankan skrip di 00_PANDUAN_LIVEBOOT.txt", curses.A_BOLD)
+        usb_entry = self.find_usb_boot_entry()
+        if fails == 0 and usb_entry is not None:
+            self.safe_addstr(13, 3, f"Tekan 'b' untuk langsung restart ke Ventoy (Boot{usb_entry.num}) tanpa pencet F2/F11!", curses.color_pair(1) | curses.A_BOLD)
         self.stdscr.refresh()
-        self.stdscr.getch()
+        key = self.stdscr.getch()
+        if key == ord("b") and fails == 0 and usb_entry is not None:
+            self.offer_bootnext_ventoy("Restart Langsung ke Ventoy (BootNext)")
 
     def screen_advanced(self) -> None:
         idx = 0
@@ -1712,6 +1763,8 @@ class DualBootTUI:
                     self.screen_checklist()
                 elif idx == 8:
                     self.screen_export()
+                elif idx == 9:
+                    self.offer_bootnext_ventoy("Restart Langsung ke Ventoy (BootNext)")
 
     def screen_diagnostics(self) -> None:
         while True:

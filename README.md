@@ -18,7 +18,7 @@ Menu utama diringkas menjadi **6 aksi cepat** (bisa pilih pakai tombol angka `1`
 - **`[1] Mode Otomatis (1 Alur)`** — *Cukup 3 pertanyaan singkat* (bisa tekan `Enter` terus untuk default!), langsung membuat skrip resize + `00_PANDUAN_LIVEBOOT.txt`, memasang `autounattend.xml` & `ventoy.json`, **otomatis memindai & menyalin ISO Windows** ke `Ventoy/Windows/`, menjalankan `sync`, dan memberi vonis `SIAP RESTART`. Jika Windows sudah terinstal, otomatis langsung melompat ke panel **Finishing**.
 - **`[2] Finishing Setelah Windows`** — 1-klik untuk menyamakan jam motherboard (`hwclock --systohc --localtime`), menjalankan `sudo limine-scan` agar Windows masuk ke menu boot Limine, menghapus sisa ISO Windows di `~/Downloads`, dan mengecek urutan boot UEFI.
 - **`[3] Cek Kondisi & Siap Restart`** — Validasi menyeluruh: flashdisk Ventoy, ISO Linux Live, ISO Windows (mendukung format resmi **UDF + El-Torito**), validitas JSON/XML, sintaks `bash -n` & UUID skrip resize, ruang `efivarfs`, plus tombol **`f`** untuk `sync`.
-- **`[4] Menu Lanjutan`** — Submenu rapi berisi semua alat satuan (Wizard 6 langkah, Otomatisasi XML Windows, Salin ISO dengan penjelajah folder visual, Atur Ruang SSD, Bersihkan Menu Boot Lama, Spesifikasi Laptop, Cek Ventoy, Checklist, & Export Skrip).
+- **`[4] Menu Lanjutan`** — Submenu rapi berisi semua alat satuan (Wizard 6 langkah, Otomatisasi XML Windows, Salin ISO dengan penjelajah folder visual, Atur Ruang SSD, Bersihkan Menu Boot Lama, Spesifikasi Laptop, Cek Ventoy, Checklist, Export Skrip, & **Restart ke Ventoy via `BootNext`** tanpa spam F2/F11/F12).
 
 ### Tampilan Utama
 - Badge fase otomatis: `[FASE: PERSIAPAN]`, `[FASE: SIAP RESIZE & INSTALL]`, atau `[FASE: WINDOWS TERPASANG]`
