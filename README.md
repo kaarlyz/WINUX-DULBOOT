@@ -13,14 +13,17 @@ Dirancang supaya pemula tidak bingung: bahasa sederhana, deteksi otomatis, tidak
 
 ## Fitur Utama
 
-- **Atur Dual Boot (Wizard)** — Panduan tanya-jawab 6 langkah: pilih versi Windows, bagi ruang SSD (preset atau angka sendiri), pilih OS utama, samakan jam Windows & Linux, siapkan skrip pembersih menu boot lama, dan salin otomatis ke flashdisk Ventoy.
-- **Otomatisasi Install Windows (`autounattend.xml` + `ventoy.json`)** — Input custom **nama akun**, **nama laptop/PC**, **password (opsional)**, dan **zona waktu** (`WIB` / `WITA` / `WIT`). Otomatis melewati layar region, Wi-Fi wajib, & login akun Microsoft, serta mematikan **Fast Startup**. *Tanpa tag `DiskConfiguration` sehingga partisi Linux tidak pernah terhapus otomatis.*
-- **Salin ISO Windows ke Ventoy** — Otomatis memindai `~/Downloads`, `~/Desktop`, `~/Documents`, dan drive lain (plus **penjelajah folder visual tanpa mengetik**!), mendeteksi download `.iso.part` yang masih berjalan, menolak file kosong (`< 100 MiB`), cek ruang kosong Ventoy, lalu salin/pindah ke `<Ventoy>/Windows/` lengkap dengan progress bar.
-- **Cek Siap Restart (Pre-Flight)** — Validasi menyeluruh sebelum restart: cek flashdisk Ventoy, ISO Linux Live, struktur ISO Windows via `bsdtar` (`bootx64.efi` & `install.wim`/`install.esd`), validitas JSON/XML, sintaks `bash -n` & kecocokan UUID pada skrip resize, ruang `efivarfs`, plus tombol **`f`** untuk menjalankan `sync`.
-- **Cek Spesifikasi Laptop** — Memeriksa mode boot UEFI, TPM 2.0, Secure Boot, NVMe, ukuran EFI/root, bootloader aktif, sisa `efivarfs`, dan kartu Wi-Fi.
-- **Atur Pembagian Ruang SSD** — Visualisasi bar SSD interaktif (`←`/`→` atau `Shift+←/→`) dengan batas aman otomatis.
-- **Bersihkan Menu Boot Lama** — Menampilkan daftar `efibootmgr`, menandai sisa entri lama/duplikat (`VenHw`), melindungi entry boot aktif (`BootCurrent`), lalu membuat skrip `clean_efi_entries.sh`.
-- **Panduan Live USB Otomatis (`00_PANDUAN_LIVEBOOT.txt`)** — Disalin ke root Ventoy **dan** `Ventoy/dualboot-setup/` berisi perintah copy-paste siap jalan saat masuk Live USB.
+Menu utama diringkas menjadi **6 aksi cepat** (bisa pilih pakai tombol angka `1`–`6` atau panah `↑`/`↓`), lengkap dengan deteksi otomatis apakah laptop sedang di **Fase Persiapan** atau **Fase Windows Terpasang**:
+
+- **`[1] Mode Otomatis (1 Alur)`** — *Cukup 3 pertanyaan singkat* (bisa tekan `Enter` terus untuk default!), langsung membuat skrip resize + `00_PANDUAN_LIVEBOOT.txt`, memasang `autounattend.xml` & `ventoy.json`, **otomatis memindai & menyalin ISO Windows** ke `Ventoy/Windows/`, menjalankan `sync`, dan memberi vonis `SIAP RESTART`. Jika Windows sudah terinstal, otomatis langsung melompat ke panel **Finishing**.
+- **`[2] Finishing Setelah Windows`** — 1-klik untuk menyamakan jam motherboard (`hwclock --systohc --localtime`), menjalankan `sudo limine-scan` agar Windows masuk ke menu boot Limine, menghapus sisa ISO Windows di `~/Downloads`, dan mengecek urutan boot UEFI.
+- **`[3] Cek Kondisi & Siap Restart`** — Validasi menyeluruh: flashdisk Ventoy, ISO Linux Live, ISO Windows (mendukung format resmi **UDF + El-Torito**), validitas JSON/XML, sintaks `bash -n` & UUID skrip resize, ruang `efivarfs`, plus tombol **`f`** untuk `sync`.
+- **`[4] Menu Lanjutan`** — Submenu rapi berisi semua alat satuan (Wizard 6 langkah, Otomatisasi XML Windows, Salin ISO dengan penjelajah folder visual, Atur Ruang SSD, Bersihkan Menu Boot Lama, Spesifikasi Laptop, Cek Ventoy, Checklist, & Export Skrip).
+
+### Tampilan Utama
+- Badge fase otomatis: `[FASE: PERSIAPAN]`, `[FASE: SIAP RESIZE & INSTALL]`, atau `[FASE: WINDOWS TERPASANG]`
+- Visualisasi bar **SSD NVMe** (`EFI | Linux | Windows`) dan bar **ruang Ventoy** secara live
+- Status sinkronisasi jam (`Jam OK` / `Jam RTC selisih!`) langsung terlihat di layar utama
 
 ---
 

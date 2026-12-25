@@ -103,6 +103,14 @@ class SystemInfo:
     ventoy_isos: List[Tuple[str, float]] = field(default_factory=list)
     has_win_iso: bool = False
     has_linux_iso: bool = False
+    has_win_installed: bool = False
+    win_ntfs_part: str = ""
+    win_ntfs_size_gib: float = 0.0
+    rtc_local_tz: bool = False
+    rtc_synced_with_local: bool = True
+    rtc_time_str: str = ""
+    local_time_str: str = ""
+    boot_order_first: str = ""
     boot_current: str = ""
     efi_entries: List[EfiEntry] = field(default_factory=list)
 
@@ -219,6 +227,10 @@ def gather_system_info() -> SystemInfo:
                                 info.root_used_gib = human_bytes_to_gib(u.used)
                             except Exception:
                                 pass
+                        elif (ch.get("fstype") or "").lower() == "ntfs" and csize >= 20 * (1024 ** 3):
+                            info.has_win_installed = True
+                            info.win_ntfs_part = cpath
+                            info.win_ntfs_size_gib = human_bytes_to_gib(csize)
 
                 # Detect Ventoy USB
                 for ch in children:
@@ -278,6 +290,9 @@ def gather_system_info() -> SystemInfo:
             cur_m = re.search(r"BootCurrent:\s*([0-9A-Fa-f]{4})", out)
             if cur_m:
                 info.boot_current = cur_m.group(1).upper()
+            ord_m = re.search(r"BootOrder:\s*([0-9A-Fa-f]{4})", out)
+            if ord_m:
+                info.boot_order_first = ord_m.group(1).upper()
             seen_labels: dict[str, int] = {}
             for line in out.splitlines():
                 em = re.match(r"Boot([0-9A-Fa-f]{4})(\*?)\s+([^\t]+)\t?(.*)$", line)
@@ -290,6 +305,8 @@ def gather_system_info() -> SystemInfo:
                 is_cur = bnum == info.boot_current
                 if is_cur:
                     info.bootloader = label
+                if "windows boot manager" in label.lower() and "bootmgfw.efi" in rest.lower():
+                    info.has_win_installed = True
                 seen_labels[label] = seen_labels.get(label, 0) + 1
                 stale_hint = (not is_cur) and (
                     rest.startswith("VenHw(99e275e7-75a0-4b37-a2e6-c5385e6c00cb)")
@@ -305,6 +322,29 @@ def gather_system_info() -> SystemInfo:
                         is_stale_hint=stale_hint,
                     )
                 )
+
+    # Check RTC sync status via timedatectl
+    if shutil.which("timedatectl"):
+        rc, out = run_cmd(["timedatectl", "status"])
+        if rc == 0:
+            lm = re.search(r"Local time:\s+\S+\s+\S+\s+(\d{2}:\d{2}:\d{2})", out)
+            rm = re.search(r"RTC time:\s+\S+\s+\S+\s+(\d{2}:\d{2}:\d{2})", out)
+            tm = re.search(r"RTC in local TZ:\s+(yes|no)", out)
+            if lm:
+                info.local_time_str = lm.group(1)
+            if rm:
+                info.rtc_time_str = rm.group(1)
+            if tm:
+                info.rtc_local_tz = tm.group(1) == "yes"
+            if info.rtc_local_tz and lm and rm:
+                try:
+                    lh, lmi, _ = [int(x) for x in info.local_time_str.split(":")]
+                    rh, rmi, _ = [int(x) for x in info.rtc_time_str.split(":")]
+                    diff = abs((lh * 60 + lmi) - (rh * 60 + rmi))
+                    diff = min(diff, 1440 - diff)
+                    info.rtc_synced_with_local = diff <= 2
+                except Exception:
+                    pass
 
     return info
 
@@ -971,13 +1011,16 @@ echo
 echo "Langkah di Windows: double-click file windows_utc_fix.reg lalu reboot."
 """
     return """#!/usr/bin/env bash
-# Sinkronisasi jam RTC agar Windows & Linux tidak selisih 7 jam (WIB)
+# Sinkronisasi jam RTC agar Windows & Linux tidak selisih 7 jam
 set -euo pipefail
-echo "Mengatur Linux memakai local RTC (sama seperti default Windows)..."
+echo "Mengatur Linux memakai local RTC & menyalin jam sistem ke motherboard..."
 sudo timedatectl set-local-rtc 1 --adjust-system-clock
+if command -v hwclock >/dev/null 2>&1; then
+  sudo hwclock --systohc --localtime
+fi
 timedatectl status
 echo
-echo "Alternatif yang lebih rapi: tetap pakai UTC di Linux dan ubah registry Windows (RealTimeIsUniversal=1)."
+echo "Pastikan 'RTC time' sudah sama dengan 'Local time'."
 """
 
 
@@ -1229,21 +1272,26 @@ class DualBootTUI:
             self.state["linux_target_gib"] = min(default_linux, max(80, int(self.info.root_size_gib) - 64))
 
         self.menu_items = [
-            ("Atur Dual Boot (Wizard)", "Panduan tanya-jawab sampai paket & skrip siap pakai"),
+            ("Mode Otomatis (1 Alur)", "Kerjakan persiapan atau finishing otomatis sesuai kondisi"),
+            ("Finishing Setelah Windows", "Samakan jam, tambah menu Limine, & hapus sisa ISO Downloads"),
+            ("Cek Kondisi & Siap Restart", "Dashboard kesiapan, bar SSD/Ventoy, & sync USB"),
+            ("Menu Lanjutan", "Akses alat satuan (resize, XML, ISO, boot lama, skrip)"),
+            ("Pindai Ulang", "Baca ulang kondisi laptop, Windows, & flashdisk"),
+            ("Keluar", "Tutup WINUX DualBoot TUI"),
+        ]
+        self.advanced_items = [
+            ("Atur Dual Boot (Wizard)", "Panduan tanya-jawab 6 langkah lengkap"),
             ("Otomatisasi Install Windows", "Atur nama akun, nama PC, & lewati login Microsoft"),
             ("Salin ISO Windows ke Ventoy", "Pindai otomatis & jelajahi folder tanpa mengetik"),
-            ("Cek Siap Restart", "Pastikan ISO, skrip, & flashdisk sudah benar semua"),
-            ("Cek Spesifikasi Laptop", "Lihat apakah perangkat cocok untuk dual boot Windows"),
-            ("Cek Flashdisk Ventoy", "Lihat sisa ruang & daftar ISO di flashdisk"),
             ("Atur Pembagian Ruang SSD", "Geser ukuran Linux vs Windows & buat skrip resize"),
             ("Bersihkan Menu Boot Lama", "Tandai sisa menu boot lama yang menumpuk di BIOS"),
+            ("Cek Spesifikasi Laptop", "Lihat detail UEFI, TPM 2.0, Secure Boot, Wi-Fi, & NVRAM"),
+            ("Cek Flashdisk Ventoy", "Lihat sisa ruang & daftar ISO di flashdisk"),
             ("Daftar Langkah Setup", "Tandai langkah yang sudah kamu selesaikan"),
             ("Simpan Semua Skrip", "Ekspor skrip + panduan 00_PANDUAN_LIVEBOOT.txt"),
-            ("Pindai Ulang", "Baca ulang kondisi laptop & flashdisk"),
-            ("Keluar", "Tutup aplikasi"),
         ]
         self.selected = 0
-        self.status_msg = "Mode aman: tidak ada partisi atau pengaturan boot yang diubah otomatis."
+        self.status_msg = "Tekan 1 atau Enter pada 'Mode Otomatis (1 Alur)' untuk mulai paling gampang."
         self.init_colors()
 
     def init_colors(self) -> None:
@@ -1272,55 +1320,398 @@ class DualBootTUI:
     def draw_header_footer(self, title: str, footer_hint: str) -> None:
         h, w = self.stdscr.getmaxyx()
         self.stdscr.erase()
-        # Top border
         line = "─" * max(0, w - 2)
         self.safe_addstr(0, 0, "┌" + line + "┐", curses.color_pair(1))
-        header_text = f"  ⚡ DualBoot Setup TUI  │  {title}  "
+        header_text = f"  ⚡ WINUX DualBoot  │  {title}  "
         self.safe_addstr(1, 0, "│", curses.color_pair(1))
         self.safe_addstr(1, 1, header_text.ljust(max(0, w - 2)), curses.A_BOLD | curses.color_pair(1))
         self.safe_addstr(1, w - 1, "│", curses.color_pair(1))
         self.safe_addstr(2, 0, "├" + line + "┤", curses.color_pair(1))
 
-        # Footer
         self.safe_addstr(h - 3, 0, "├" + line + "┤", curses.color_pair(1))
         self.safe_addstr(h - 2, 0, "│", curses.color_pair(1))
         self.safe_addstr(h - 2, 2, footer_hint, curses.A_DIM)
         self.safe_addstr(h - 2, w - 1, "│", curses.color_pair(1))
         self.safe_addstr(h - 1, 0, "└" + line + "┘", curses.color_pair(1))
 
+    def draw_bar(self, y: int, x: int, width: int, segments: List[Tuple[float, int]]) -> None:
+        total = sum(max(0.0, v) for v, _ in segments)
+        if total <= 0 or width <= 2:
+            return
+        cur_x = x
+        rem = width
+        for idx, (val, cpair) in enumerate(segments):
+            if idx == len(segments) - 1:
+                seg_w = max(0, rem)
+            else:
+                seg_w = max(0, int(round((val / total) * width)))
+                seg_w = min(seg_w, rem)
+            if seg_w > 0:
+                self.safe_addstr(y, cur_x, "█" * seg_w, curses.color_pair(cpair))
+                cur_x += seg_w
+                rem -= seg_w
+
     def draw_main(self) -> None:
-        self.draw_header_footer("Menu Utama", "↑/↓ atau j/k: Pilih   Enter: Buka   r: Refresh   q: Keluar")
+        self.draw_header_footer("Auto Dual-Boot Manager", "1-6 atau ↑/↓: Pilih   Enter: Buka   r: Pindai Ulang   q: Keluar")
         h, w = self.stdscr.getmaxyx()
 
-        # Quick summary box
-        win_badge = "WIN ISO ADA" if self.info.has_win_iso else "WIN ISO BELUM ADA"
-        win_color = curses.color_pair(2) if self.info.has_win_iso else curses.color_pair(3)
-        self.safe_addstr(4, 3, f"Perangkat : {self.info.vendor} {self.info.product}", curses.A_BOLD)
-        self.safe_addstr(5, 3, f"Sistem    : {self.info.uefi_bits} │ {self.info.tpm_version} │ Secure Boot: {self.info.secure_boot}")
-        self.safe_addstr(6, 3, f"SSD /     : {self.info.root_part} ({self.info.root_used_gib:.1f}/{self.info.root_size_gib:.1f} GiB terpakai, {self.info.root_fstype})")
-        self.safe_addstr(7, 3, "Ventoy    : ", 0)
-        if self.info.ventoy_mounts:
-            self.safe_addstr(7, 15, f"{self.info.ventoy_free_gib:.1f} GiB kosong │ ", 0)
-            self.safe_addstr(7, 36, f"[{win_badge}]", win_color | curses.A_BOLD)
+        # Compact phase badge
+        if self.info.has_win_installed:
+            phase_txt = "[FASE: WINDOWS TERPASANG]"
+            phase_col = curses.color_pair(2) | curses.A_BOLD
+        elif self.info.has_win_iso and self.info.ventoy_mounts:
+            phase_txt = "[FASE: SIAP RESIZE & INSTALL]"
+            phase_col = curses.color_pair(1) | curses.A_BOLD
         else:
-            self.safe_addstr(7, 15, "Tidak terdeteksi (colokkan flashdisk Ventoy)", curses.color_pair(3))
+            phase_txt = "[FASE: PERSIAPAN]"
+            phase_col = curses.color_pair(3) | curses.A_BOLD
 
-        self.safe_addstr(9, 3, "PILIH MODUL:", curses.color_pair(1) | curses.A_BOLD)
+        self.safe_addstr(4, 3, f"{self.info.vendor} {self.info.product}  ", curses.A_BOLD)
+        self.safe_addstr(4, 3 + len(f"{self.info.vendor} {self.info.product}  "), phase_txt, phase_col)
+        rtc_badge = (
+            "Jam OK" if (not self.info.rtc_local_tz or self.info.rtc_synced_with_local) else "Jam RTC selisih!"
+        )
+        self.safe_addstr(5, 3, f"{self.info.uefi_bits} │ {self.info.tpm_version} │ Boot: {self.info.bootloader} │ {rtc_badge}")
+
+        # Visual SSD bar
+        bar_w = max(18, min(48, w - 34))
+        self.safe_addstr(7, 3, "SSD    : ", curses.A_BOLD)
+        if self.info.has_win_installed:
+            self.draw_bar(7, 12, bar_w, [(self.info.efi_size_gib, 3), (self.info.root_size_gib, 2), (self.info.win_ntfs_size_gib, 1)])
+            self.safe_addstr(7, 14 + bar_w, f"Linux {self.info.root_size_gib:.0f}G │ Win {self.info.win_ntfs_size_gib:.0f}G")
+        else:
+            self.draw_bar(7, 12, bar_w, [(self.info.efi_size_gib, 3), (self.info.root_used_gib, 2), (max(1.0, self.info.root_size_gib - self.info.root_used_gib), 6)])
+            self.safe_addstr(7, 14 + bar_w, f"Linux {self.info.root_used_gib:.0f}/{self.info.root_size_gib:.0f}G")
+
+        # Visual Ventoy bar
+        self.safe_addstr(8, 3, "Ventoy : ", curses.A_BOLD)
+        if self.info.ventoy_mounts:
+            used_v = max(0.0, self.info.ventoy_total_gib - self.info.ventoy_free_gib)
+            self.draw_bar(8, 12, bar_w, [(used_v, 1), (self.info.ventoy_free_gib, 2)])
+            iso_tag = "ISO WIN ADA" if self.info.has_win_iso else "BELUM ADA ISO WIN"
+            self.safe_addstr(8, 14 + bar_w, f"Kosong {self.info.ventoy_free_gib:.1f}G │ {iso_tag}")
+        else:
+            self.safe_addstr(8, 12, "Tidak terdeteksi (colokkan flashdisk Ventoy)", curses.color_pair(3))
+
+        self.safe_addstr(10, 3, "PILIH AKSI:", curses.color_pair(1) | curses.A_BOLD)
 
         for idx, (label, desc) in enumerate(self.menu_items):
-            y = 11 + idx
+            y = 12 + idx
             if y >= h - 5:
                 break
-            prefix = " ▸ " if idx == self.selected else "   "
+            num = idx + 1
             if idx == self.selected:
-                bar = f"{prefix}{label:<26} {desc}"
+                bar = f" ▸ [{num}] {label:<26} {desc}"
                 self.safe_addstr(y, 2, bar.ljust(max(0, w - 5)), curses.color_pair(5) | curses.A_BOLD)
             else:
-                self.safe_addstr(y, 2, f"{prefix}{label:<26}", curses.A_BOLD)
-                self.safe_addstr(y, 31, desc, curses.A_DIM)
+                self.safe_addstr(y, 2, f"   [{num}] {label:<26}", curses.A_BOLD)
+                self.safe_addstr(y, 36, desc, curses.A_DIM)
 
         self.safe_addstr(h - 4, 3, f"Status: {self.status_msg}", curses.color_pair(2))
         self.stdscr.refresh()
+
+    def run_external_interactive(self, cmd: List[str], banner: str = "") -> int:
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            if banner:
+                print(f"\n\033[1;36m=== {banner} ===\033[0m\n")
+            res = subprocess.run(cmd, check=False)
+            input("\nTekan Enter untuk kembali ke WINUX TUI...")
+            return res.returncode
+        finally:
+            curses.reset_prog_mode()
+            self.stdscr.refresh()
+
+    def find_leftover_win_installers(self) -> List[Tuple[Path, float]]:
+        dl = Path.home() / "Downloads"
+        leftovers: List[Tuple[Path, float]] = []
+        if not dl.is_dir():
+            return leftovers
+        for p in sorted(dl.iterdir()):
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if (low.endswith(".iso") and is_windows_iso_name(p.name)) or "windows11installationassistant" in low or "mediacreationtool" in low:
+                try:
+                    leftovers.append((p, human_bytes_to_gib(p.stat().st_size)))
+                except OSError:
+                    continue
+        return leftovers
+
+    def screen_post_install(self) -> None:
+        while True:
+            self.info = gather_system_info()
+            leftovers = self.find_leftover_win_installers()
+            leftover_gib = sum(sz for _, sz in leftovers)
+            rtc_ok = (not self.info.rtc_local_tz) or self.info.rtc_synced_with_local
+            boot_ok = (not self.info.boot_current) or (self.info.boot_order_first == self.info.boot_current)
+
+            opts: List[Tuple[str, str]] = [
+                (
+                    f"[{'OK' if rtc_ok else 'PERLU'}] Samakan jam motherboard (hwclock)",
+                    f"Lokal: {self.info.local_time_str or '?'} │ RTC: {self.info.rtc_time_str or '?'} — jalankan sudo hwclock --systohc --localtime",
+                ),
+                (
+                    "[AKSI] Tambah Windows ke menu boot Limine",
+                    "Jalankan sudo limine-scan (ketik nomor Windows Boot Manager)" if shutil.which("limine-scan") else "limine-scan tidak ditemukan",
+                ),
+                (
+                    f"[{'BERSIH' if not leftovers else f'HEMAT {leftover_gib:.1f}G'}] Hapus sisa file ISO Windows di ~/Downloads",
+                    f"{len(leftovers)} file ditemukan" if leftovers else "Tidak ada sisa installer Windows di ~/Downloads",
+                ),
+                (
+                    f"[{'OK' if boot_ok else 'CEK'}] Cek urutan boot UEFI",
+                    f"Boot #1: Boot{self.info.boot_order_first or '?'} │ Aktif: Boot{self.info.boot_current or '?'} ({self.info.bootloader})",
+                ),
+                ("Jalankan SEMUA langkah finishing otomatis", "Samakan jam → buka limine-scan → tanya hapus sisa ISO"),
+            ]
+            sel = self.prompt_choice(
+                "Finishing Setelah Install Windows",
+                "Rapikan sisa pengaturan dual boot dalam 1 layar:",
+                opts,
+                4,
+            )
+            if sel is None:
+                return
+            if sel in (0, 4):
+                self.run_external_interactive(
+                    ["bash", "-c", "sudo timedatectl set-local-rtc 1 --adjust-system-clock && sudo hwclock --systohc --localtime && timedatectl status"],
+                    "Menyamakan jam motherboard (RTC) ke waktu lokal",
+                )
+            if sel in (1, 4):
+                if shutil.which("limine-scan"):
+                    self.run_external_interactive(["sudo", "limine-scan"], "Menambahkan Windows ke menu boot Limine (ketik nomor Windows lalu Enter)")
+            if sel in (2, 4) and leftovers:
+                names = ", ".join(p.name for p, _ in leftovers)
+                confirm = self.prompt_choice(
+                    "Hapus Sisa Installer Windows?",
+                    f"Hemat {leftover_gib:.2f} GiB di ~/Downloads ({names}):",
+                    [("Ya, hapus file sisa di ~/Downloads", "File di Ventoy tidak tersentuh"), ("Tidak, biarkan dulu", "Lewati")],
+                    0,
+                )
+                if confirm == 0:
+                    for p, _ in leftovers:
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+                    self.status_msg = f"Hemat {leftover_gib:.2f} GiB — sisa installer Windows dihapus."
+            if sel == 3:
+                self.run_external_interactive(["efibootmgr", "-v"], "Urutan Boot UEFI saat ini")
+
+    def copy_iso_with_progress(self, src_path: Path, dest_path: Path, move_mode: bool = False) -> bool:
+        try:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            total_bytes = src_path.stat().st_size
+            copied = 0
+            chunk_size = 4 * 1024 * 1024
+            _, w = self.stdscr.getmaxyx()
+            bar_w = max(20, min(60, w - 12))
+            with open(src_path, "rb") as fsrc, open(dest_path, "wb") as fdst:
+                while True:
+                    chunk = fsrc.read(chunk_size)
+                    if not chunk:
+                        break
+                    fdst.write(chunk)
+                    copied += len(chunk)
+                    pct = (copied / max(1, total_bytes)) * 100.0
+                    filled = int(bar_w * (copied / max(1, total_bytes)))
+                    self.draw_header_footer("Menyalin ISO ke Ventoy...", "Harap tunggu — jangan cabut flashdisk!")
+                    self.safe_addstr(5, 3, f"File   : {src_path.name}", curses.A_BOLD)
+                    self.safe_addstr(6, 3, f"Tujuan : {dest_path}")
+                    self.safe_addstr(8, 3, "[" + "█" * filled + "░" * (bar_w - filled) + f"] {pct:5.1f}%", curses.color_pair(2) | curses.A_BOLD)
+                    self.safe_addstr(9, 3, f"{human_bytes_to_gib(copied):.2f} / {human_bytes_to_gib(total_bytes):.2f} GiB")
+                    self.stdscr.refresh()
+            if move_mode:
+                src_path.unlink()
+            return True
+        except Exception as exc:
+            self.draw_header_footer("Gagal Menyalin ISO", "Tekan tombol apa saja untuk kembali")
+            self.safe_addstr(5, 3, f"[FAIL] Error: {exc}", curses.color_pair(4) | curses.A_BOLD)
+            self.stdscr.refresh()
+            self.stdscr.getch()
+            return False
+
+    def screen_one_flow_auto(self) -> None:
+        self.info = gather_system_info()
+        # Smart auto-routing: if Windows is already installed, jump straight to finishing!
+        if self.info.has_win_installed:
+            self.screen_post_install()
+            return
+
+        cfg = dict(self.state.get("setup_config", {}))
+        ai = dict(self.state.get("autounattend", {}))
+        min_linux = max(50, int(self.info.root_used_gib) + 25)
+        max_linux = max(min_linux, int(self.info.root_size_gib) - 64)
+        half = max(min_linux, min(max_linux, int(self.info.root_size_gib // 2)))
+        focus_win = max(min_linux, min(max_linux, int(self.info.root_size_gib * 0.35)))
+        focus_linux = max(min_linux, min(max_linux, int(self.info.root_size_gib * 0.65)))
+
+        # Quick Question 1/3: Disk split
+        s_opts = [
+            (f"Seimbang 50/50 (~{half}G Linux / ~{int(round(self.info.root_size_gib - half))}G Win)", "Cocok untuk kebanyakan orang"),
+            (f"Lega Windows (~{focus_win}G Linux / ~{int(round(self.info.root_size_gib - focus_win))}G Win)", "Cocok kalau sering gaming / app besar di Windows"),
+            (f"Lega Linux (~{focus_linux}G Linux / ~{int(round(self.info.root_size_gib - focus_linux))}G Win)", "Cocok kalau sehari-hari fokus di Linux"),
+            ("Ketik angka sendiri...", f"Rentang aman Linux: {min_linux}–{max_linux} GiB"),
+        ]
+        rs = self.prompt_choice("Mode Otomatis [1/3] — Bagi Ruang SSD", "Pilih pembagian ruang SSD:", s_opts, 0)
+        if rs is None:
+            return
+        if rs == 0:
+            linux_gib = half
+        elif rs == 1:
+            linux_gib = focus_win
+        elif rs == 2:
+            linux_gib = focus_linux
+        else:
+            txt = self.prompt_text("Mode Otomatis [1/3] — Angka Sendiri", f"Ukuran Linux (GiB, {min_linux}-{max_linux}):", str(half))
+            if txt is None:
+                return
+            try:
+                linux_gib = max(min_linux, min(max_linux, int(float(txt))))
+            except ValueError:
+                linux_gib = half
+
+        # Quick Question 2/3: Windows Username (Enter = default!)
+        default_user = sanitize_win_username(ai.get("username") or os.environ.get("USER", "User"))
+        default_host = sanitize_computer_name(ai.get("computer_name") or (f"{self.info.vendor}-WIN11" if self.info.vendor != "Unknown" else "MY-WIN11"))
+        raw_user = self.prompt_text("Mode Otomatis [2/3] — Nama Akun Windows", "Ketik nama akun Windows (Enter = pakai default):", default_user)
+        if raw_user is None:
+            return
+        username = sanitize_win_username(raw_user)
+
+        # Quick Question 3/3: Clock sync
+        rt = self.prompt_choice(
+            "Mode Otomatis [3/3] — Samakan Jam Windows & Linux",
+            "Supaya jam tidak loncat 7 jam saat pindah OS:",
+            [
+                ("Ikut jam Windows (Paling simpel)", "Otomatis dibuatkan skrip + hwclock langsung sinkron"),
+                ("UTC + Registry Windows", "Otomatis dimasukkan ke autounattend.xml & file .reg"),
+            ],
+            0,
+        )
+        if rt is None:
+            return
+        rtc_mode = "local_rtc" if rt == 0 else "win_utc"
+
+        # Save all preferences cleanly
+        boot_label = self.info.bootloader if self.info.bootloader and self.info.bootloader != "Unknown" else "Bootloader Linux"
+        cfg.update(
+            {
+                "windows_version": "Windows 11",
+                "default_boot": f"{boot_label} (Linux utama)",
+                "rtc_mode": rtc_mode,
+                "network_plan": "Otomatis dilewati saat setup (autounattend.xml)",
+                "clean_efi": sum(1 for e in self.info.efi_entries if e.is_stale_hint and not e.is_current) > 0,
+                "export_dir": str(DEFAULT_EXPORT_DIR),
+            }
+        )
+        ai.update(
+            {
+                "username": username,
+                "computer_name": sanitize_computer_name(default_host if default_host.lower() != username.lower() else f"{username[:10]}-PC"),
+                "password": "",
+                "timezone": "SE Asia Standard Time",
+                "locale": "en-US",
+            }
+        )
+        self.state["linux_target_gib"] = linux_gib
+        self.state["setup_config"] = cfg
+        self.state["autounattend"] = ai
+        save_state(self.state)
+
+        # Automated execution pipeline!
+        self.draw_header_footer("Mode Otomatis Sedang Berjalan...", "Menyiapkan semua file ke laptop & Ventoy")
+        self.safe_addstr(5, 3, "[1/4] Membuat skrip resize, panduan 00_PANDUAN_LIVEBOOT.txt, & checklist...", curses.color_pair(1))
+        self.stdscr.refresh()
+        has_ventoy = bool(self.info.ventoy_mounts)
+        export_bundle(self.info, self.state, DEFAULT_EXPORT_DIR, copy_to_ventoy=has_ventoy)
+
+        self.safe_addstr(6, 3, "[2/4] Memasang autounattend.xml & ventoy.json ke Ventoy...", curses.color_pair(1))
+        self.stdscr.refresh()
+        write_ventoy_autounattend(self.info, self.state, DEFAULT_EXPORT_DIR, install_to_ventoy=has_ventoy)
+
+        # Auto-detect & copy Windows ISO if missing on Ventoy!
+        copied_iso_msg = "Sudah ada di Ventoy" if self.info.has_win_iso else "Belum ditemukan ISO Windows selesai"
+        if has_ventoy and not self.info.has_win_iso:
+            self.safe_addstr(7, 3, "[3/4] Memindai ISO Windows otomatis di laptop...", curses.color_pair(1))
+            self.stdscr.refresh()
+            isos, _ = scan_system_for_isos(self.info.ventoy_mounts)
+            win_cands = [(p, sz) for p, sz, iw in isos if iw and sz >= 0.1]
+            if win_cands:
+                src_p, src_sz = win_cands[0]
+                if self.info.ventoy_free_gib >= src_sz + 0.1:
+                    dest_p = Path(self.info.ventoy_mounts[0]) / "Windows" / src_p.name
+                    ok = self.copy_iso_with_progress(src_p, dest_p, move_mode=False)
+                    copied_iso_msg = f"Disalin otomatis: {src_p.name}" if ok else "Gagal menyalin"
+                else:
+                    copied_iso_msg = f"Ruang Ventoy tidak cukup ({self.info.ventoy_free_gib:.1f}G < {src_sz:.1f}G)"
+
+        # Flush USB + final check
+        self.draw_header_footer("Mode Otomatis — Finalisasi...", "Menjalankan cek kesiapan & sync USB")
+        self.safe_addstr(5, 3, "[4/4] Menjalankan sync & Cek Siap Restart...", curses.color_pair(1))
+        self.stdscr.refresh()
+        if has_ventoy:
+            run_cmd(["sync"], timeout=60)
+        self.info = gather_system_info()
+        checks = run_preflight_checks(self.info)
+        fails = sum(1 for st, _, _ in checks if st == "FAIL")
+
+        self.status_msg = "Mode Otomatis selesai! " + ("SIAP RESTART!" if fails == 0 else f"Masih {fails} item kurang.")
+        self.draw_header_footer("Mode Otomatis Selesai!", "Tekan Enter untuk melihat / kembali")
+        verdict = "✔ SEMUA SIAP RESTART!" if fails == 0 else f"⚠ Hampir siap ({fails} cek perlu perhatian)"
+        self.safe_addstr(4, 3, verdict, curses.color_pair(2 if fails == 0 else 3) | curses.A_BOLD)
+        self.safe_addstr(6, 5, f"Pembagian SSD  : Linux ~{linux_gib} GiB │ Windows ~{int(round(self.info.root_size_gib - linux_gib))} GiB")
+        self.safe_addstr(7, 5, f"Akun Windows   : {username} @ {ai['computer_name']} (tanpa password dulu)")
+        self.safe_addstr(8, 5, f"ISO Windows    : {copied_iso_msg}")
+        self.safe_addstr(9, 5, f"Panduan USB    : 00_PANDUAN_LIVEBOOT.txt & dualboot-setup/")
+        self.safe_addstr(11, 3, "Langkah berikutnya: Restart → Boot Ventoy → Jalankan skrip di 00_PANDUAN_LIVEBOOT.txt", curses.A_BOLD)
+        self.stdscr.refresh()
+        self.stdscr.getch()
+
+    def screen_advanced(self) -> None:
+        idx = 0
+        while True:
+            self.draw_header_footer("Menu Lanjutan (Alat Satuan)", "↑/↓: Pilih   Enter: Buka   Esc/q: Kembali")
+            h, w = self.stdscr.getmaxyx()
+            for i, (label, desc) in enumerate(self.advanced_items):
+                y = 5 + i
+                if y >= h - 4:
+                    break
+                if i == idx:
+                    bar = f" ▸ {label:<28} {desc}"
+                    self.safe_addstr(y, 2, bar.ljust(max(0, w - 5)), curses.color_pair(5) | curses.A_BOLD)
+                else:
+                    self.safe_addstr(y, 2, f"   {label:<28}", curses.A_BOLD)
+                    self.safe_addstr(y, 33, desc, curses.A_DIM)
+            self.stdscr.refresh()
+            ch = self.stdscr.getch()
+            if ch in (ord("q"), 27):
+                break
+            elif ch in (curses.KEY_UP, ord("k")):
+                idx = (idx - 1) % len(self.advanced_items)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                idx = (idx + 1) % len(self.advanced_items)
+            elif ch in (10, 13):
+                if idx == 0:
+                    self.screen_setup_wizard()
+                elif idx == 1:
+                    self.screen_autounattend()
+                elif idx == 2:
+                    self.screen_import_iso()
+                elif idx == 3:
+                    self.screen_resize_planner()
+                elif idx == 4:
+                    self.screen_efi_manager()
+                elif idx == 5:
+                    self.screen_diagnostics()
+                elif idx == 6:
+                    self.screen_ventoy()
+                elif idx == 7:
+                    self.screen_checklist()
+                elif idx == 8:
+                    self.screen_export()
 
     def screen_diagnostics(self) -> None:
         while True:
@@ -2306,6 +2697,22 @@ class DualBootTUI:
             self.stdscr.getch()
             break
 
+    def _dispatch_main(self, idx: int) -> bool:
+        if idx == 0:
+            self.screen_one_flow_auto()
+        elif idx == 1:
+            self.screen_post_install()
+        elif idx == 2:
+            self.screen_preflight()
+        elif idx == 3:
+            self.screen_advanced()
+        elif idx == 4:
+            self.info = gather_system_info()
+            self.status_msg = "Data laptop & flashdisk diperbarui."
+        elif idx == 5:
+            return False
+        return True
+
     def run(self) -> None:
         while True:
             self.draw_main()
@@ -2318,32 +2725,13 @@ class DualBootTUI:
                 self.selected = (self.selected + 1) % len(self.menu_items)
             elif ch == ord("r"):
                 self.info = gather_system_info()
-                self.status_msg = "Data sistem diperbarui."
+                self.status_msg = "Data laptop & flashdisk diperbarui."
+            elif ord("1") <= ch <= ord(str(len(self.menu_items))):
+                self.selected = ch - ord("1")
+                if not self._dispatch_main(self.selected):
+                    break
             elif ch in (10, 13):
-                if self.selected == 0:
-                    self.screen_setup_wizard()
-                elif self.selected == 1:
-                    self.screen_autounattend()
-                elif self.selected == 2:
-                    self.screen_import_iso()
-                elif self.selected == 3:
-                    self.screen_preflight()
-                elif self.selected == 4:
-                    self.screen_diagnostics()
-                elif self.selected == 5:
-                    self.screen_ventoy()
-                elif self.selected == 6:
-                    self.screen_resize_planner()
-                elif self.selected == 7:
-                    self.screen_efi_manager()
-                elif self.selected == 8:
-                    self.screen_checklist()
-                elif self.selected == 9:
-                    self.screen_export()
-                elif self.selected == 10:
-                    self.info = gather_system_info()
-                    self.status_msg = "Data sistem diperbarui."
-                elif self.selected == 11:
+                if not self._dispatch_main(self.selected):
                     break
 
 
