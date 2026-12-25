@@ -244,16 +244,18 @@ def gather_system_info() -> SystemInfo:
             info.ventoy_total_gib = human_bytes_to_gib(usage.total)
             info.ventoy_free_gib = human_bytes_to_gib(usage.free)
             scan_dirs = [vpath]
-            seen_dirs: set[Path] = {vpath.resolve()}
+            vst = vpath.stat()
+            seen_dirs: set[Tuple[int, int]] = {(vst.st_dev, vst.st_ino)}
             for sub in ("Windows", "ISO", "iso", "windows"):
                 sp = vpath / sub
                 if sp.is_dir():
                     try:
-                        rsp = sp.resolve()
+                        st = sp.stat()
+                        key = (st.st_dev, st.st_ino)
                     except OSError:
                         continue
-                    if rsp not in seen_dirs:
-                        seen_dirs.add(rsp)
+                    if key not in seen_dirs:
+                        seen_dirs.add(key)
                         scan_dirs.append(sp)
             for sdir in scan_dirs:
                 for item in sorted(sdir.iterdir()):
